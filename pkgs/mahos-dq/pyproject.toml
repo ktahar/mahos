@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools", "wheel"]
+requires = ["setuptools>=77.0.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -8,7 +8,7 @@ version = "0.4.0"
 description = "Defect spin Qubits research protocols based on mahos"
 readme = "README.rst"
 requires-python = ">=3.11, <3.14"
-license = { text = "BSD License (BSD-3-Clause)" }
+license = "BSD-3-Clause"
 keywords = [ "measurement automation", "laboratory automation", "instrumentation", ]
 authors = [
     { name = "Kosuke Tahara", email = "ktaha@mosk.tytlabs.co.jp" },
