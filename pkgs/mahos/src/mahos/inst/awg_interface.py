@@ -12,9 +12,11 @@ Two public data forms are provided so that workers are not forced to materialize
   per-channel sample arrays.
 - File-backed flat waveform form (:meth:`AWGInterface.configure_waveforms_file`):
   the same payload in a shared HDF5 transport file.
-- Sequence form (:meth:`AWGInterface.configure_sequence`): reusable
-  :class:`AWGSegment` sample segments referenced by :class:`AWGStep` entries
-  carrying loop counts (e.g. ``Block.Nrep`` maps to ``AWGStep.loops``).
+- Sequence form (:meth:`AWGInterface.configure_sequence`) and its file-backed version
+  (:meth:`AWGInterface.configure_sequence_file`): reusable
+  :class:`AWGSegment` sample segments referenced by :class:`AWGStep` entries.
+  Steps mirror pulse generator blocks: ``Block.Nrep`` and ``Block.trigger`` map to
+  ``AWGStep.Nrep`` and ``AWGStep.trigger``.
 
 Conventions:
 
@@ -36,7 +38,7 @@ import typing as T
 import numpy as np
 
 from mahos.inst.interface import InstrumentInterface
-from mahos.msgs.inst.awg_msgs import TriggerType, AWGSegment, AWGStep
+from mahos.msgs.inst.awg_msgs import TriggerType, AWGSegment, AWGStep, DigitalTiming
 
 
 class AWGInterface(InstrumentInterface):
@@ -118,17 +120,17 @@ class AWGInterface(InstrumentInterface):
     ) -> bool:
         """Configure the AWG with a sequence of reusable segments.
 
-        TODO (reserved): Note that there is no real consumer/provider of this interface yet.
-
         Instruments with hardware sequence mode map this to segment memory and
         a step program; instruments without it may flatten the expanded
         sequence into a single waveform (memory permitting).
 
         :param segments: reusable sample segments (unique names).
-        :param steps: sequence program; each step references a segment by name
-            and carries a loop count and transition behavior.
+        :param steps: sequence program; each step references a segment by name,
+            carries a repetition count, and may wait for a trigger before starting.
         :param rate: sample rate in Hz (see configure_waveforms()).
-        :param trigger_type: the trigger type.
+        :param trigger_type: the source of trigger events awaited by steps with
+            ``trigger=True``. Instruments may reject ``IMMEDIATE`` with such steps,
+            or a non-``IMMEDIATE`` type without them.
         :param n_runs: repetition number of the whole sequence. if None, runs infinitely.
 
         """
@@ -144,15 +146,40 @@ class AWGInterface(InstrumentInterface):
             label="sequence",
         )
 
+    def configure_sequence_file(
+        self,
+        file_name: str,
+        rate: float,
+        trigger_type: TriggerType = TriggerType.IMMEDIATE,
+        n_runs: int | None = None,
+    ) -> bool:
+        """Configure the AWG from a sequence file in its static transport directory.
+
+        The file is written by :func:`mahos.inst.awg_file.save_sequence`. ``file_name`` must
+        be a basename (see :meth:`configure_waveforms_file`). Other arguments are the same
+        as :meth:`configure_sequence`.
+
+        """
+
+        return self.configure(
+            {
+                "file_name": file_name,
+                "rate": rate,
+                "trigger_type": trigger_type,
+                "n_runs": n_runs,
+            },
+            label="sequence_file",
+        )
+
     def trigger(self) -> bool:
         """Issue software trigger (one replay when armed)."""
 
         return self.set("trigger")
 
-    def get_digital_rate(self, sample_rate: float) -> float | None:
-        """Get synchronous digital update rate for sample_rate."""
+    def get_digital_timing(self, sample_rate: float) -> DigitalTiming | None:
+        """Get timing (update rate and minimum duration) of digital outputs at sample_rate."""
 
-        return self.get("digital_rate", sample_rate)
+        return self.get("digital_timing", sample_rate)
 
     def get_finished(self) -> bool:
         """Get if the AWG has finished the configured runs and is ready."""
@@ -193,10 +220,18 @@ class AWGInterface(InstrumentInterface):
         Reported keys include: ``analog_channels`` (physical channel indices),
         ``sample_rate`` (min, max), ``amplitude_mV`` (min, max),
         ``power_dBm`` (max at the amplitude limit),
-        ``memory_samples``, ``granularity`` (min size, step),
-        ``num_xio_lines``, ``digital_lines`` (name -> route with X line and
-        physical source channel),
+        ``memory_samples`` (total sample words across all analog channels; a pattern
+        of N samples on C channels needs N * C), ``granularity`` (min size, step),
+        ``digital_lines`` (name -> instrument-specific physical route),
+        ``load_impedance``,
         ``trigger_types``, ``has_sequence_mode`` and ``file_transport``.
+        Instruments whose channels have independent memories may also report
+        ``memory_per_channel``; when present, it should be checked instead of
+        ``memory_samples``.
+        Instrument-specific keys may follow (e.g. ``num_xio_lines`` for Spectrum).
+        Instruments with sequence mode may report ``segment_granularity``
+        (min size, step) for sequence segments, ``linear_playtime_samples``,
+        ``max_segments``, ``max_steps`` and ``max_loops``.
 
         """
 

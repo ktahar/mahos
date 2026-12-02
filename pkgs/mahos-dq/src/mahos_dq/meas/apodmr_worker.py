@@ -912,6 +912,8 @@ class Pulser(SGPGPulserBase, APODMRPulserBase):
     :type pulser.block_base: int
     :param pulser.divide_block: (has preset) Default value of divide_block.
     :type pulser.divide_block: bool
+    :param pulser.base_width: (default: 8e-9) Default value of base_width in seconds.
+    :type pulser.base_width: float
     :param pulser.sg_freq: default value of sg frequency
     :type pulser.sg_freq: float
     :param pulser.channel_remap: mapping to fix default channel names.
@@ -1083,6 +1085,8 @@ class AWGPulser(AWGPulserBase, APODMRPulserBase):
     :type pulser.block_base: int
     :param pulser.divide_block: (has preset) Default value of divide_block.
     :type pulser.divide_block: bool
+    :param pulser.base_width: (default: 8e-9) Default value of base_width in seconds.
+    :type pulser.base_width: float
     :param pulser.awg_rate: default value of AWG sampling frequency
     :type pulser.awg_rate: float | int | list[int]
     :param pulser.file_transport_dir: (optional) writer-side directory for shared HDF5 waveform
@@ -1168,7 +1172,7 @@ class AWGPulser(AWGPulserBase, APODMRPulserBase):
             return False
         d = APODMRData(params, label)
         try:
-            self.make_generators(self.awg.get_digital_rate(params["awg"]["rate"]))
+            self.make_generators(self.awg.get_digital_timing(params["awg"]["rate"]).rate)
             blocks, freq, _, _, trace_length_ticks = self.generate_blocks(d)
             pd_rate = params["pd"]["rate"]
         except (ValueError, KeyError):
@@ -1197,7 +1201,7 @@ class AWGPulser(AWGPulserBase, APODMRPulserBase):
             self.logger.error("Error stopping AWG.")
             return False
         try:
-            self.make_generators(self.awg.get_digital_rate(params["awg"]["rate"]))
+            self.make_generators(self.awg.get_digital_timing(params["awg"]["rate"]).rate)
             blocks, self.freq, laser_timing, trigger_timing, trace_length_ticks = (
                 self.generate_blocks()
             )

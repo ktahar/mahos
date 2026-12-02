@@ -26,6 +26,19 @@ class TriggerType(enum.Enum):
     HARDWARE_FALLING = 3  # hardware trigger, falling edge
 
 
+class DigitalTiming(T.NamedTuple):
+    """Timing of synchronous digital outputs of an AWG at a sample rate.
+
+    :ivar rate: digital update rate in Hz.
+    :ivar min_duration: minimum duration in seconds of a constant digital level
+        (high or low), or None if unconstrained.
+
+    """
+
+    rate: float
+    min_duration: float | None
+
+
 class AWGWaveform(Message):
     """Bounded preview of a rendered AWG waveform for visualization.
 
@@ -79,8 +92,6 @@ class AWGWaveform(Message):
 class AWGSegment:
     """One reusable analog / digital sample segment of an AWG sequence.
 
-    TODO (reserved): Note that there is no real consumer/provider of this class yet.
-
     :ivar name: unique segment name, referenced by :class:`AWGStep`.
     :ivar analog: mapping physical analog channel index -> float samples in
         normalized full-scale fraction [-1, +1].
@@ -98,21 +109,24 @@ class AWGSegment:
 class AWGStep:
     """One step of an AWG sequence program.
 
-    TODO (reserved): Note that there is no real consumer/provider of this class yet.
+    The semantics mirror :class:`Block <mahos.msgs.inst.pg_msgs.Block>` of pulse generators:
+    a step optionally waits for a trigger event and then replays its segment `Nrep` times.
+
+    While waiting, outputs hold the last sample of the previous step (or the instrument's
+    idle value before the first step), so the previous segment should end at the desired
+    idle level (e.g., analog zero and markers low).
+    The source of trigger events is selected by the ``trigger_type`` of
+    :meth:`configure_sequence() <mahos.inst.awg_interface.AWGInterface.configure_sequence>`.
+    Instruments without a native "wait before step" feature may emulate it, e.g., by
+    inserting a short hold segment repeated until a trigger event; the trigger-to-output
+    delay may then fluctuate by up to the hold segment length.
 
     :ivar segment: name of the :class:`AWGSegment` to replay.
-    :ivar loops: number of consecutive replays of the segment (>= 1).
-    :ivar transition: behavior after the loops finish:
-
-        - ``"end_loop"`` (default): continue with the next step.
-        - ``"end_sequence"``: final step; pattern ends here.
-        - ``"end_loop_on_trigger"``: repeat the segment until a trigger event,
-          then continue. Requires hardware sequence mode; instruments without
-          it (e.g. the M5i.6360-x16, whose feature register reports no
-          sequence mode) reject this transition.
+    :ivar Nrep: number of consecutive replays of the segment (>= 1).
+    :ivar trigger: whether this step waits for a trigger event before starting.
 
     """
 
     segment: str
-    loops: int = 1
-    transition: str = "end_loop"
+    Nrep: int = 1
+    trigger: bool = False

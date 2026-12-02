@@ -799,7 +799,10 @@ class CommonPulserBase(Worker, ConfAccessorMixin, ABC):
         num_pattern = self.generators[label].num_pattern()
 
         ## common_pulses
-        d["base_width"] = P.FloatParam(8e-9, 1e-9, 1e-4)
+        base_width = self._conf_pos_num("base_width", 8e-9)
+        if not (1e-9 <= base_width <= 1e-4):
+            raise ValueError(f"conf base_width must be within [1e-9, 1e-4]: {base_width}")
+        d["base_width"] = P.FloatParam(base_width, 1e-9, 1e-4)
         d["laser_delay"] = P.FloatParam(0.0, 0.0, 1e-3)
         d["laser_width"] = P.FloatParam(3e-6, 1e-9, 1e-3)
         d["mw_delay"] = P.FloatParam(1e-6, 0.0, 1e-3)
@@ -1425,6 +1428,8 @@ class Pulser(SGPGPulserBase, PODMRPulserBase):
     :type pulser.block_base: int
     :param pulser.divide_block: (has preset) Default value of divide_block.
     :type pulser.divide_block: bool
+    :param pulser.base_width: (default: 8e-9) Default value of base_width in seconds.
+    :type pulser.base_width: float
     :param pulser.sg_freq: default value of sg frequency
     :type pulser.sg_freq: float
     :param pulser.channel_remap: mapping to fix default channel names.
@@ -1576,7 +1581,7 @@ class AWGPulserBase(CommonPulserBase):
         awg_rate = V.check_pos_num(awg_rate, "awg_rate")
         self._interval_splitter = IntervalSplitter(self.conf, self.logger.warn)
         self._pg_freq = 0.0
-        self.make_generators(self.awg.get_digital_rate(awg_rate))
+        self.make_generators(self.awg.get_digital_timing(awg_rate).rate)
 
     def get_timing_info(
         self, params: P.ParamDict[str, P.PDValue] | dict[str, P.RawPDValue], label: str
@@ -1584,7 +1589,7 @@ class AWGPulserBase(CommonPulserBase):
         try:
             params = P.unwrap(params)
             awg_rate = ParamAccessor(params).child("awg").pos_num("rate")
-            pg_freq = self.awg.get_digital_rate(awg_rate)
+            pg_freq = self.awg.get_digital_timing(awg_rate).rate
             if pg_freq is not None:
                 try:
                     V.check_pos_num(pg_freq, "Digital rate from AWG")
@@ -1628,6 +1633,23 @@ class AWGPulserBase(CommonPulserBase):
                 ("block_base", 1),
                 ("reduce_start_divisor", 10),
                 ("minimum_block_length", 1),
+                ("divide_block", False),
+            ],
+        )
+        # For the sequence form, each block must be a multiple of the memory vector
+        # (48 samples in precision mode, 64 in speed mode) and at least 5 vectors long.
+        # The preset values cover both DAC modes: block_base = 192 (LCM of 48 and 64)
+        # and minimum_block_length = 384 (a multiple of 192, >= 5 * 64).
+        # Instruments with only one DAC mode can use smaller values in conf:
+        # (block_base, minimum_block_length) = (48, 240) for precision mode only,
+        # or (64, 320) for speed mode only.
+        # The base_width measurement parameter must also be a multiple of the vector.
+        loader.add_preset(
+            "Keysight_M8190A",
+            [
+                ("block_base", 192),
+                ("reduce_start_divisor", 10),
+                ("minimum_block_length", 384),
                 ("divide_block", False),
             ],
         )
@@ -1694,6 +1716,12 @@ class AWGPulserBase(CommonPulserBase):
             ),
             file_transport=P.BoolParam(False, doc="Send AWG waveform via the file transport"),
         )
+        if awg_bounds.get("has_sequence_mode", False):
+            params["awg"]["form"] = P.StrChoiceParam(
+                "waveforms",
+                ("waveforms", "sequence"),
+                doc="AWG data form: flat waveform or sequence of per-block segments",
+            )
         return True
 
     def _validate_file_transport(self, params: dict, awg_bounds: dict) -> bool:
@@ -1743,6 +1771,15 @@ class AWGPulserBase(CommonPulserBase):
 class AWGPulser(AWGPulserBase, PODMRPulserBase):
     """Worker for Pulse ODMR using an AWG as signal source.
 
+    If the AWG supports sequences, ``awg.form = "sequence"`` uploads one segment per
+    block instead of a flat waveform. Each block length must then satisfy the segment
+    granularity of the AWG (``segment_granularity`` in its bounds): the ``base_width``
+    parameter (its default is set by ``pulser.base_width``), ``block_base``, and
+    ``minimum_block_length`` should be multiples of the segment step
+    (e.g., 48 or 64 samples for Keysight M8190A precision or speed mode).
+    With ``divide_block``, repeated blocks carrying MW must span an integer number of
+    carrier cycles to preserve the carrier phase; otherwise rendering fails.
+
     :param pulser.start_delay: (sec.) delay before starting AWG output. (default: 0.5)
         A non-zero value is recommended when multi_histogram mode is used.
     :type pulser.start_delay: float
@@ -1767,6 +1804,8 @@ class AWGPulser(AWGPulserBase, PODMRPulserBase):
     :type pulser.block_base: int
     :param pulser.divide_block: (has preset) Default value of divide_block.
     :type pulser.divide_block: bool
+    :param pulser.base_width: (default: 8e-9) Default value of base_width in seconds.
+    :type pulser.base_width: float
     :param pulser.awg_rate: default value of AWG sampling frequency
     :type pulser.awg_rate: float | int | list[int]
     :param pulser.file_transport_dir: (optional) writer-side directory for shared HDF5 waveform
@@ -1816,7 +1855,7 @@ class AWGPulser(AWGPulserBase, PODMRPulserBase):
             return False
         d = PODMRData(params, label)
         try:
-            self.make_generators(self.awg.get_digital_rate(params["awg"]["rate"]))
+            self.make_generators(self.awg.get_digital_timing(params["awg"]["rate"]).rate)
             blocks, freq, _ = self.generate_blocks(d)
         except (ValueError, KeyError):
             self.logger.exception(f"Invalid params for {label}")
@@ -1842,7 +1881,7 @@ class AWGPulser(AWGPulserBase, PODMRPulserBase):
             self.logger.error("Error stopping AWG.")
             return False
         try:
-            self.make_generators(self.awg.get_digital_rate(params["awg"]["rate"]))
+            self.make_generators(self.awg.get_digital_timing(params["awg"]["rate"]).rate)
             blocks, self.freq, laser_timing = self.generate_blocks()
         except (ValueError, KeyError):
             self.logger.exception(f"Invalid params for {self.data.label}")

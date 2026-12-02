@@ -9,8 +9,11 @@ AWG (Arbitrary Waveform Generator) module.
 """
 
 from mahos.inst.awg.spectrum import Spectrum_AWG_Core, Spectrum_AWG
+from mahos.inst.awg.keysight import Keysight_M8190A_Core, Keysight_M8190A
 
 __all__ = [
     "Spectrum_AWG_Core",
     "Spectrum_AWG",
+    "Keysight_M8190A_Core",
+    "Keysight_M8190A",
 ]

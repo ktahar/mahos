@@ -82,8 +82,10 @@ def test_waveform_rejects_invalid_inputs(kwargs):
         (10e9, 1.25e9),
     ],
 )
-def test_get_digital_rate_uses_spectrum_divisors(awg, sample_rate, expected):
-    assert awg.get("digital_rate", sample_rate) == expected
+def test_get_digital_timing_uses_spectrum_divisors(awg, sample_rate, expected):
+    timing = awg.get("digital_timing", sample_rate)
+    assert timing.rate == expected
+    assert timing.min_duration == 4e-9
 
 
 def test_configure_immediate_waveform_and_lifecycle(awg):
@@ -246,6 +248,5 @@ def test_bounds_report_waveform_capabilities(awg):
         "trigger": {"line": 0, "source": 0},
         "laser": {"line": 1, "source": 0},
     }
-    assert bounds["digital_min_duration"] == 4e-9
     assert not bounds["has_sequence_mode"]
     assert not bounds["file_transport"]

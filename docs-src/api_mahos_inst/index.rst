@@ -15,6 +15,7 @@ Instrument modules
 
    Instrument
    InstrumentInterface
+   awg
    camera
    daq
    digitizer

@@ -9,6 +9,7 @@ Added
 ^^^^^
 
 - inst: ``digitizer`` module and ``Spectrum_AnalogIn`` Instrument.
+- inst: ``awg`` module and ``Spectrum_AWG`` and ``Keysight_M8190A`` Instruments.
 - ODMR:
 
   - new params ``final_delay`` and ``post_gate_delay`` (for certain modes).

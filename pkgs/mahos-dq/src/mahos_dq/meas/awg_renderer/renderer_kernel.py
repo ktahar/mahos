@@ -11,6 +11,9 @@ PODMR/APODMR generators keep producing logical :class:`Blocks[Block]
 forms of :class:`AWGInterface <mahos.inst.awg_interface.AWGInterface>`:
 
 - :func:`render_flat`: flat per-channel arrays for ``configure_waveforms``.
+- :func:`render_sequence`: one :class:`AWGSegment <mahos.msgs.inst.awg_msgs.AWGSegment>`
+  per block and one :class:`AWGStep <mahos.msgs.inst.awg_msgs.AWGStep>` per block
+  (respecting ``Block.Nrep`` and ``Block.trigger``) for ``configure_sequence``.
 
 Block-channel interpretation
 ----------------------------
@@ -46,6 +49,19 @@ Conventions
   Each edge is off by at most half an AWG sample; results report the maximum error.
   raises ValueError if any intervals that collapsed to zero length.
 
+Sequence form
+-------------
+
+Each block is rendered once as a segment at its global start sample (the first
+repetition), carrying tone states across blocks. Hence blocks with ``Nrep == 1`` are
+identical to the flat rendering, in both global and local phase modes. Replays of a
+block with ``Nrep > 1`` reuse the same samples, so such a block must span an integer
+number of AWG samples, and an integer number of carrier cycles for every tone that is
+on in it (otherwise ValueError is raised). Trigger waits are not part of the timeline:
+the carrier time after a waiting step continues as if the wait had zero length.
+Segments are not padded: the length of each block must satisfy the segment
+granularity (see ``get_bounds()['segment_granularity']``).
+
 """
 
 from __future__ import annotations
@@ -57,9 +73,14 @@ from fractions import Fraction
 
 import numpy as np
 
+from mahos.msgs.inst.awg_msgs import AWGSegment, AWGStep
 from mahos.msgs.inst.pg_msgs import Block, Blocks
 from mahos.util.unit import dBm_to_Vpeak
 import mahos.util.validation as V
+
+
+#: Tolerance (in carrier cycles) of the accumulated phase drift of repeated segments.
+REPEAT_PHASE_TOLERANCE = 1e-6
 
 
 def dBm_to_mVpeak(power_dBm: float, impedance: float = 50.0) -> float:
@@ -153,6 +174,41 @@ class FlatResult:
 
 
 @dataclass
+class SequenceResult:
+    """Result of :func:`render_sequence` (arguments of ``configure_sequence``).
+
+    :ivar segments: one segment per block; digital tracks are RLE lists.
+    :ivar steps: one step per block.
+    :ivar segment_samples: sample count of each segment (one repetition).
+    :ivar rendered_samples: expanded sample count of the whole sequence (without waits).
+
+    """
+
+    segments: list[AWGSegment]
+    steps: list[AWGStep]
+    rate: float
+    amplitude_mV: dict[int, float]
+    segment_samples: list[int]
+    rendered_samples: int
+    max_rounding_error_sec: float
+
+    @property
+    def actual_samples(self) -> int:
+        """Expanded sample count (sequence segments are not padded)."""
+
+        return self.rendered_samples
+
+    @property
+    def memory_samples(self) -> int:
+        """Sample count stored in memory per channel."""
+
+        return sum(self.segment_samples)
+
+    def has_trigger(self) -> bool:
+        return any(st.trigger for st in self.steps)
+
+
+@dataclass
 class _ToneState:
     """Keeps Tone's active state and current sampling point origin for local-phase rendering."""
 
@@ -204,7 +260,9 @@ def required_amplitude_mV(params: RenderParams) -> dict[int, float]:
     return amplitudes
 
 
-def _as_blocks(blocks: Blocks[Block] | T.Sequence[Block]) -> list[Block]:
+def _as_blocks(
+    blocks: Blocks[Block] | T.Sequence[Block], allow_trigger: bool = False
+) -> list[Block]:
     lst = list(blocks)
     if not lst:
         raise ValueError("blocks must be non-empty.")
@@ -219,10 +277,10 @@ def _as_blocks(blocks: Blocks[Block] | T.Sequence[Block]) -> list[Block]:
                 )
         if b.raw_length() <= 0:
             raise ValueError(f"block {b.name!r} duration must be positive")
-        if b.trigger:
+        if b.trigger and not allow_trigger:
             raise ValueError(
                 f"block {b.name!r} has trigger=True; trigger-wait blocks are not supported "
-                "by the AWG backend (the whole pattern is replayed per AWG trigger instead)."
+                "by the flat AWG form (the whole pattern is replayed per AWG trigger instead)."
             )
     return lst
 
@@ -405,7 +463,7 @@ def flat_samples_estimate(
 ) -> int:
     """Logical sample count of flat rendering (before granularity padding)."""
 
-    blocks = _as_blocks(blocks)
+    blocks = _as_blocks(blocks, allow_trigger=True)
     ratio = _sample_ratio(pg_freq, rate)
     total = sum(b.total_length() for b in blocks)
     return int(round(total * ratio))
@@ -495,3 +553,182 @@ def render_flat(
         rendered_samples=rendered_samples,
         max_rounding_error_sec=max_err / rate,
     )
+
+
+def sequence_memory_estimate(
+    blocks: Blocks[Block] | T.Sequence[Block], pg_freq: float, rate: float
+) -> int:
+    """Approximate sample count of sequence segments in memory (one repetition per block)."""
+
+    blocks = _as_blocks(blocks, allow_trigger=True)
+    ratio = _sample_ratio(pg_freq, rate)
+    return sum(int(round(b.raw_length() * ratio)) for b in blocks)
+
+
+def _check_repeat_phase(block: Block, n: int, rate: float, params: RenderParams, analog_on):
+    """Check that replays of a repeated block preserve the carrier phase of active tones."""
+
+    for tone, on in zip(params.tones, analog_on):
+        if not on:
+            continue
+        cycles = tone.freq * n / rate
+        drift = abs(cycles - round(cycles)) * (block.Nrep - 1)
+        if drift > REPEAT_PHASE_TOLERANCE:
+            raise ValueError(
+                f"block {block.name!r} (Nrep = {block.Nrep}) carries tone {tone.channel!r} "
+                f"over {n} samples, which is not an integer number of carrier cycles "
+                f"({cycles:.6f}); replaying it would break the carrier phase. "
+                "Disable divide_block or use the flat waveform form."
+            )
+
+
+def _check_repeat_local_phase(block: Block, params: RenderParams, tone_states: list[_ToneState]):
+    """Reject repeated blocks whose first replay continues an MW pulse of the previous block.
+
+    In local phase mode, such a pulse keeps the phase origin of the previous block in the
+    first replay but restarts it in the later replays, so the replays are not identical.
+
+    """
+
+    intervals = [ch for ch, duration in block.pattern if duration > 0]
+    for tone, state in zip(params.tones, tone_states):
+        on = [tone.channel in ch for ch in intervals]
+        if state.active and on[0] and not all(on):
+            raise ValueError(
+                f"block {block.name!r} (Nrep = {block.Nrep}) continues the {tone.channel!r} "
+                "pulse of the previous block; with local_phase, its replays would have "
+                "different carrier phases. Disable divide_block or use the flat form."
+            )
+
+
+def render_sequence(
+    blocks: Blocks[Block] | T.Sequence[Block],
+    pg_freq: float,
+    rate: float,
+    params: RenderParams,
+    segment_granularity: tuple[int, int],
+) -> SequenceResult:
+    """Render blocks into the sequence form of ``configure_sequence``.
+
+    Each block becomes one segment (named ``"{index}:{block.name}"``) and one step
+    with the block's ``Nrep`` and ``trigger``. See the module docstring for the carrier
+    phase handling.
+
+    :param blocks: logical pattern.
+    :param pg_freq: block time base in Hz (samples of `blocks` are at this rate).
+    :param rate: AWG sample rate in Hz (use the instrument's actual rate).
+    :param segment_granularity: (min_samples, step) of sequence segments
+        (see ``get_bounds()['segment_granularity']``). Segments are not padded.
+    :raises ValueError: if a segment violates the granularity or a repeated block would
+        break the carrier phase.
+
+    """
+
+    blocks = _as_blocks(blocks, allow_trigger=True)
+    _validate_channels(blocks, params)
+    amplitudes, fractions = _fractions(params)
+    ratio = _sample_ratio(pg_freq, rate)
+    mn, step = map(int, V.check_pos_integers(segment_granularity, 2, "segment_granularity"))
+
+    segments = []
+    steps = []
+    segment_samples = []
+    max_err = 0.0
+    tone_states = [_ToneState() for _ in params.tones]
+
+    t_pg = 0  # global cumulative pg samples
+    s0 = 0  # global cumulative AWG samples
+    for i, b in enumerate(blocks):
+        t0 = t_pg
+        raw = b.raw_length()
+        if b.Nrep > 1 and (raw * ratio).denominator != 1:
+            raise ValueError(
+                f"block {b.name!r} (Nrep = {b.Nrep}) has a duration of "
+                f"{float(raw * ratio)} AWG samples, which is not an integer"
+            )
+        n = round((t0 + raw) * ratio) - round(t0 * ratio)
+        if n < mn or n % step:
+            raise ValueError(
+                f"block {b.name!r} has {n} AWG samples, violating the segment granularity "
+                f"(min {mn}, step {step}). Make base_width (and block_base / "
+                f"minimum_block_length of the pulse generator) multiples of the step "
+                f"(in PG ticks: min {float(mn / ratio)}, step {float(step / ratio)})."
+            )
+        if b.Nrep > 1 and params.local_phase:
+            _check_repeat_local_phase(b, params, tone_states)
+        analog, tracks, err = _render_pattern(
+            b.pattern, s0, n, rate, ratio, params, fractions, b, tone_states, t0_pg=t0
+        )
+        if b.Nrep > 1:
+            tones_on = [any(tone.channel in ch for ch, _ in b.pattern) for tone in params.tones]
+            _check_repeat_phase(b, n, rate, params, tones_on)
+        max_err = max(max_err, err)
+
+        name = f"{i}:{b.name}"
+        digital = {ch: rle_encode(track) for ch, track in tracks.items() if track.any()}
+        segments.append(AWGSegment(name, analog, digital))
+        steps.append(AWGStep(name, Nrep=b.Nrep, trigger=b.trigger))
+        segment_samples.append(n)
+
+        t_pg += raw * b.Nrep
+        s0 += n * b.Nrep
+
+    return SequenceResult(
+        segments=segments,
+        steps=steps,
+        rate=float(rate),
+        amplitude_mV=amplitudes,
+        segment_samples=segment_samples,
+        rendered_samples=s0,
+        max_rounding_error_sec=max_err / rate,
+    )
+
+
+def expand_sequence_digital(
+    result: SequenceResult,
+    names: T.Iterable[str],
+    max_repeats: int | None = None,
+    max_samples: int | None = None,
+) -> dict[str, list[tuple[bool, int]]]:
+    """Expand digital tracks of a sequence into RLE lists over the whole timeline.
+
+    :param max_repeats: if given, replays of a segment containing an edge are limited to
+        this number. Constant segments are always expanded exactly.
+    :param max_samples: if given, stop expanding once this many samples are covered
+        (the result may exceed it).
+
+    """
+
+    seg_index = {seg.name: i for i, seg in enumerate(result.segments)}
+    out = {}
+    for name in names:
+        runs: list[list] = []
+
+        def push(value: bool, count: int):
+            if count <= 0:
+                return
+            if runs and runs[-1][0] == value:
+                runs[-1][1] += count
+            else:
+                runs.append([value, count])
+
+        covered = 0
+        for st in result.steps:
+            if max_samples is not None and covered >= max_samples:
+                break
+            i = seg_index[st.segment]
+            n = result.segment_samples[i]
+            seg_runs = result.segments[i].digital.get(name, [(False, n)])
+            if len(seg_runs) == 1:
+                push(bool(seg_runs[0][0]), n * st.Nrep)
+                covered += n * st.Nrep
+                continue
+            reps = st.Nrep if max_repeats is None else min(st.Nrep, max_repeats)
+            if max_samples is not None:
+                reps = min(reps, -(-(max_samples - covered) // n))
+            covered += n * reps
+            for _ in range(reps):
+                for value, count in seg_runs:
+                    push(bool(value), int(count))
+        out[name] = [(bool(v), int(c)) for v, c in runs]
+    return out

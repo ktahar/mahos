@@ -11,6 +11,10 @@ Behavior:
 - Rendering/validation (:meth:`render`) does no hardware writes, so workers
   can fail early (before arming detectors) on amplitude/memory violations.
 - Each card-output amplitude is set to its summed tone peaks (exact per-tone dBm).
+- The data form is selected by the ``awg.form`` parameter: ``"waveforms"`` (default,
+  flat waveform) or ``"sequence"`` (one segment per block, see
+  :func:`render_sequence() <mahos_dq.meas.awg_renderer.renderer_kernel.render_sequence>`).
+
 
 """
 
@@ -23,7 +27,7 @@ import typing as T
 import numpy as np
 
 from mahos.inst.awg_interface import AWGInterface
-from mahos.inst.awg_file import save_waveforms
+from mahos.inst.awg_file import save_sequence, save_waveforms
 from mahos.node.log import DummyLogger
 from mahos.util.param import ParamAccessor
 from mahos.util.file_transport import SharedFileTransport
@@ -65,6 +69,45 @@ def _minmax_preview(data: np.ndarray, max_points: int) -> tuple[np.ndarray, np.n
 
     index = np.concatenate(indices).astype(np.uint64, copy=False)
     return index, np.asarray(data[index], dtype=np.float32)
+
+
+FORMS = ("waveforms", "sequence")
+
+
+def _truncate_runs(runs: list[tuple[bool, int]], n: int) -> list[tuple[bool, int]]:
+    out = []
+    remaining = n
+    for value, count in runs:
+        if remaining <= 0:
+            break
+        out.append((value, min(count, remaining)))
+        remaining -= count
+    return out
+
+
+def _expand_sequence_preview(
+    res: K.SequenceResult, n: int
+) -> tuple[dict[int, np.ndarray], dict[str, list[tuple[bool, int]]]]:
+    """Expand the first `n` samples of a rendered sequence for preview."""
+
+    seg_index = {seg.name: i for i, seg in enumerate(res.segments)}
+    channels = tuple(res.segments[0].analog) if res.segments else ()
+    parts: dict[int, list[np.ndarray]] = {ch: [] for ch in channels}
+    filled = 0
+    for st in res.steps:
+        if filled >= n:
+            break
+        seg = res.segments[seg_index[st.segment]]
+        seg_n = res.segment_samples[seg_index[st.segment]]
+        reps = min(st.Nrep, -(-(n - filled) // seg_n))
+        for ch in channels:
+            parts[ch].append(np.tile(seg.analog[ch], reps))
+        filled += seg_n * reps
+    analog = {ch: (np.concatenate(p)[:n] if p else np.zeros(0)) for ch, p in parts.items()}
+    names = sorted({name for seg in res.segments for name in seg.digital})
+    expanded = K.expand_sequence_digital(res, names, max_samples=n)
+    digital = {name: _truncate_runs(runs, n) for name, runs in expanded.items()}
+    return analog, digital
 
 
 class AWGRenderer(object):
@@ -114,7 +157,11 @@ class AWGRenderer(object):
     def _validate_digital_min_duration(
         digital: dict[str, T.Any], rate: float, min_duration: float | None
     ):
-        """Validate contiguous high and low durations of synchronous digital outputs."""
+        """Validate contiguous high and low durations of synchronous digital outputs.
+
+        :param digital: mapping name to a bool track or RLE list over one replay.
+
+        """
 
         if min_duration is None:
             return
@@ -122,7 +169,7 @@ class AWGRenderer(object):
 
         min_samples = int(math.ceil(min_duration * rate - 1e-12))
         for name, track in digital.items():
-            runs = K.rle_encode(track)
+            runs = track if isinstance(track, list) else K.rle_encode(track)
             if len(runs) <= 1:
                 continue
 
@@ -140,6 +187,43 @@ class AWGRenderer(object):
                         f"digital_min_duration {min_duration:.3e} s "
                         f"({min_samples} samples)"
                     )
+
+    @staticmethod
+    def _memory_limit(bounds: dict) -> tuple[int, bool] | None:
+        """Return (limit, per_channel) of the AWG memory, or None if unknown.
+
+        ``memory_per_channel`` (for AWGs with independent channel memories) is preferred
+        over the total ``memory_samples`` across channels.
+
+        """
+
+        per_channel = bounds.get("memory_per_channel")
+        if per_channel is not None:
+            return int(V.check_pos_int(per_channel, "memory_per_channel")), True
+        total = bounds.get("memory_samples")
+        if total is not None:
+            return int(V.check_pos_int(total, "memory_samples")), False
+        return None
+
+    def _check_memory(self, samples: int, mem: tuple[int, bool] | None, what: str):
+        """Check `samples` per channel against the AWG memory (raises ValueError)."""
+
+        if mem is None:
+            return
+        limit, per_channel = mem
+        if per_channel:
+            if samples > limit:
+                raise ValueError(
+                    f"{what} uses {samples:_d} samples per channel, "
+                    f"exceeding AWG memory {limit:_d} per channel"
+                )
+            return
+        total = samples * len(self.channels)
+        if total > limit:
+            raise ValueError(
+                f"{what} uses {total:_d} sample words across {len(self.channels)} channels, "
+                f"exceeding AWG memory {limit:_d}"
+            )
 
     def _validate_rate(self, rate: float, bounds: dict) -> float:
         rate = V.check_pos_num(rate, "AWG rate")
@@ -161,7 +245,7 @@ class AWGRenderer(object):
 
         :param pg_freq: logical time base of the blocks in Hz.
         :param params: measurement parameters including ``awg.rate`` and optional
-            ``awg.local_phase``.
+            ``awg.local_phase``, ``awg.form`` and ``awg.file_transport``.
         :returns: render meta-data dict (also accessible through :meth:`get_meta_data`).
         :raises ValueError: on inconsistent params, amplitude limit or memory
             violation, or sequence-form incompatibility.
@@ -173,6 +257,12 @@ class AWGRenderer(object):
 
         awg_params = ParamAccessor(params).child("awg")
         rate = self._validate_rate(awg_params.pos_num("rate"), bounds)
+        form = awg_params.str("form", "waveforms")
+        if form not in FORMS:
+            raise ValueError(f"awg.form must be one of {FORMS}: {form!r}")
+        if form == "sequence":
+            if not bounds.get("has_sequence_mode", False):
+                raise ValueError("AWG does not support the sequence form.")
         pg_freq = V.check_pos_num(pg_freq, "PG frequency")
         available = tuple(bounds["analog_channels"])
         unavailable = [channel for channel in self.channels if channel not in available]
@@ -194,6 +284,7 @@ class AWGRenderer(object):
         amplitudes_mV = {}
         required = K.required_amplitude_mV(rp)
         amp_bounds = V.check_numbers(bounds["amplitude_mV"], 2, "amplitude_mV bounds")
+        amp_min = V.check_nonneg_num(amp_bounds[0], "minimum AWG amplitude")
         amp_max = V.check_pos_num(amp_bounds[1], "maximum AWG amplitude")
         for channel, requested in required.items():
             amplitude_mV = int(math.ceil(requested - 1e-9)) if requested > 0.0 else 0
@@ -202,38 +293,36 @@ class AWGRenderer(object):
                     f"CH{channel} tone peak sum {requested:.1f} mV exceeds the amplitude "
                     f"limit {amp_max} mV; reduce power or raise amp_limit_mV."
                 )
+            if 0 < amplitude_mV < amp_min:
+                raise ValueError(
+                    f"CH{channel} tone peak sum {requested:.1f} mV is below the minimum "
+                    f"AWG amplitude {amp_min} mV; raise power and use an external attenuator."
+                )
             amplitudes_mV[channel] = amplitude_mV
         rp.amplitude_mV = {
             channel: float(amplitude) for channel, amplitude in amplitudes_mV.items()
         }
 
         gran = bounds["granularity"]
-        mem = bounds["memory_samples"]
-        if mem is not None:
-            V.check_pos_int(mem, "memory_samples")
+        mem = self._memory_limit(bounds)
+        timing = self.awg.get_digital_timing(rate)
+        if timing is None:
+            raise ValueError("failed to get digital timing of the AWG")
+        min_duration = timing.min_duration
 
-        n = K.flat_samples_estimate(blocks, pg_freq, rate)
-        total = n * len(self.channels)
-        if mem and total > mem:
-            raise ValueError(
-                f"estimated pattern uses {total:_d} sample words across "
-                f"{len(self.channels)} channels, exceeding AWG memory {mem:_d}"
-            )
-        res = K.render_flat(blocks, pg_freq, rate, rp, granularity=gran)
-
-        self._validate_digital_min_duration(res.digital, rate, bounds.get("digital_min_duration"))
-
-        # TODO: form = "sequence" will be added in the future.
-        form = "waveforms"
+        if form == "sequence":
+            res = self._render_sequence(blocks, pg_freq, rate, rp, bounds, mem)
+            stored = res.memory_samples
+            self._validate_sequence_digital(res, rate, min_duration)
+        else:
+            n = K.flat_samples_estimate(blocks, pg_freq, rate)
+            self._check_memory(n, mem, "estimated pattern")
+            res = K.render_flat(blocks, pg_freq, rate, rp, granularity=gran)
+            stored = res.actual_samples
+            self._validate_digital_min_duration(res.digital, rate, min_duration)
+        self._check_memory(stored, mem, "pattern")
 
         n = res.actual_samples
-        total = n * len(self.channels)
-        if mem and total > mem:
-            raise ValueError(
-                f"pattern uses {total:_d} sample words across {len(self.channels)} channels, "
-                f"exceeding AWG memory {mem:_d}"
-            )
-
         self._pending = (res, form, amplitudes_mV, rate)
         self._meta = {
             "form": form,
@@ -246,7 +335,51 @@ class AWGRenderer(object):
             "actual_duration": n / rate,
             "max_rounding_error_sec": res.max_rounding_error_sec,
         }
+        if form == "sequence":
+            self._meta.update(
+                n_segments=len(res.segments), n_steps=len(res.steps), memory_samples=stored
+            )
         return dict(self._meta)
+
+    def _render_sequence(
+        self,
+        blocks: Blocks[Block] | T.Sequence[Block],
+        pg_freq: float,
+        rate: float,
+        rp: K.RenderParams,
+        bounds: dict,
+        mem: tuple[int, bool] | None,
+    ) -> K.SequenceResult:
+        n_blocks = len(blocks)
+        for key, count, what in (
+            ("max_segments", n_blocks, "segments"),
+            ("max_steps", n_blocks, "steps"),
+        ):
+            limit = bounds.get(key)
+            if limit is not None and count > limit:
+                raise ValueError(f"pattern needs {count} {what}, exceeding AWG limit {limit}")
+        max_loops = bounds.get("max_loops")
+        if max_loops is not None:
+            for b in blocks:
+                if b.Nrep > max_loops:
+                    raise ValueError(
+                        f"block {b.name!r} Nrep {b.Nrep} exceeds AWG limit {max_loops}"
+                    )
+
+        n = K.sequence_memory_estimate(blocks, pg_freq, rate)
+        self._check_memory(n, mem, "estimated segments")
+        gran = bounds.get("segment_granularity", bounds["granularity"])
+        return K.render_sequence(blocks, pg_freq, rate, rp, segment_granularity=gran)
+
+    def _validate_sequence_digital(
+        self, res: K.SequenceResult, rate: float, min_duration: float | None
+    ):
+        if min_duration is None:
+            return
+        names = {name for seg in res.segments for name in seg.digital}
+        # two replays of a segment are enough to expose every interval exactly.
+        digital = K.expand_sequence_digital(res, sorted(names), max_repeats=2)
+        self._validate_digital_min_duration(digital, rate, min_duration)
 
     def upload(
         self,
@@ -286,6 +419,26 @@ class AWGRenderer(object):
                 trigger_type=trigger_type,
                 n_runs=n_runs,
             )
+        elif form == "sequence":
+            if res.has_trigger() and trigger_type == TriggerType.IMMEDIATE:
+                return self.fail_with(
+                    "Pattern contains trigger-wait blocks; trigger_type must not be IMMEDIATE."
+                )
+            if file_transport:
+                ok = self._upload_file(
+                    lambda path: save_sequence(path, res.segments, res.steps),
+                    lambda name: self.awg.configure_sequence_file(
+                        name, rate, trigger_type=trigger_type, n_runs=n_runs
+                    ),
+                )
+            else:
+                ok = self.awg.configure_sequence(
+                    res.segments,
+                    res.steps,
+                    rate,
+                    trigger_type=trigger_type,
+                    n_runs=n_runs,
+                )
         else:
             return self.fail_with(f"Form {form} is not supported yet.")
         if not ok:
@@ -317,7 +470,22 @@ class AWGRenderer(object):
         trigger_type: TriggerType,
         n_runs: int | None,
     ) -> bool:
-        """Write an atomic transport file and synchronously configure the AWG from it."""
+        return self._upload_file(
+            lambda path: save_waveforms(path, analog, digital),
+            lambda name: self.awg.configure_waveforms_file(
+                name, rate, trigger_type=trigger_type, n_runs=n_runs
+            ),
+        )
+
+    def _upload_file(
+        self, write: T.Callable[[str], None], configure: T.Callable[[str], bool]
+    ) -> bool:
+        """Write an atomic transport file and synchronously configure the AWG from it.
+
+        :param write: function writing the payload to the given path.
+        :param configure: function configuring the AWG from the given file basename.
+
+        """
 
         if self._file_transport is None:
             return self.fail_with("AWG file transport is not configured.")
@@ -326,16 +494,11 @@ class AWGRenderer(object):
         file_name = transport.new_name("awg")
         final_path = transport.resolve(file_name)
         try:
-            self.logger.debug(f"writing waveforms to {final_path}")
-            transport.publish(file_name, lambda path: save_waveforms(path, analog, digital))
+            self.logger.debug(f"writing AWG data to {final_path}")
+            transport.publish(file_name, write)
             size = self._file_size_string(final_path)
             self.logger.debug(f"finished writing {size}")
-            return self.awg.configure_waveforms_file(
-                file_name,
-                rate,
-                trigger_type=trigger_type,
-                n_runs=n_runs,
-            )
+            return configure(file_name)
         except Exception:
             self.logger.exception(f"Failed AWG file transport using {final_path}.")
             return False
@@ -364,16 +527,20 @@ class AWGRenderer(object):
             raise ValueError("max_points must be at least 2.")
         marker_freq = V.check_pos_num(marker_freq, "marker frequency")
 
-        res, _, amplitudes_mV, rate = self._pending
+        res, form, amplitudes_mV, rate = self._pending
         preview_samples = min(res.actual_samples, max_samples)
+        if form == "sequence":
+            analog_src, digital = _expand_sequence_preview(res, preview_samples)
+        else:
+            analog_src = {ch: samples[:preview_samples] for ch, samples in res.analog.items()}
+            digital = {
+                name: K.rle_encode(track[:preview_samples]) for name, track in res.digital.items()
+            }
         analog = {}
         reduced = preview_samples > max_points
-        for channel, samples in res.analog.items():
-            analog[channel] = _minmax_preview(samples[:preview_samples], max_points)
+        for channel, samples in analog_src.items():
+            analog[channel] = _minmax_preview(samples, max_points)
 
-        digital = {
-            name: K.rle_encode(track[:preview_samples]) for name, track in res.digital.items()
-        }
         ratio = rate / marker_freq
         converted_markers = [int(round(marker * ratio)) for marker in markers]
         converted_markers = [

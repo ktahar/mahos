@@ -26,8 +26,14 @@ import numpy as np
 
 from mahos.inst.instrument import Instrument
 from mahos.inst.awg_file import load_waveforms
+from mahos.inst.awg.common import (
+    expand_digital,
+    norm_trigger_type,
+    parse_amplitudes,
+    unknown_keys,
+)
 from mahos.msgs import param_msgs as P
-from mahos.msgs.inst.awg_msgs import TriggerType
+from mahos.msgs.inst.awg_msgs import TriggerType, DigitalTiming
 from mahos.util.unit import dBm_to_Vpeak, Vpeak_to_dBm
 from mahos.util.conf import ConfAccessorMixin
 from mahos.util.param import ParamAccessor
@@ -1111,7 +1117,8 @@ class Spectrum_AWG(Instrument, ConfAccessorMixin):
         Every configured source channel must be active when uploading a waveform.
     :type markers: dict[str, dict[str, int] | int]
     :param digital_min_duration: (default: 4e-9) minimum duration in seconds of a
-        constant synchronous digital-output level, reported through ``get("bounds")``.
+        constant synchronous digital-output level, reported through
+        ``get("digital_timing", sample_rate)``.
     :type digital_min_duration: float
     :param load_impedance: (default: 50.0) load impedance in Ohm used for
         dBm <-> voltage conversion (set("power", dBm), get("power")).
@@ -1146,7 +1153,8 @@ class Spectrum_AWG(Instrument, ConfAccessorMixin):
       amplitude from dBm via load_impedance.
     - ``get("opc")``, ``get("status")``, ``get("info")``, ``get("sample_rate")``,
       ``get("waveform_info")``, ``get("finished")``, ``get("length")``,
-      ``get("offsets")``, ``get("power")``, ``get("bounds")``.
+      ``get("offsets")``, ``get("power")``, ``get("bounds")``,
+      ``get("digital_timing", sample_rate)``.
 
     """
 
@@ -1214,8 +1222,8 @@ class Spectrum_AWG(Instrument, ConfAccessorMixin):
 
         # Reset the card state and set amplitude only (that's managed independently of configure).
         self._reset()
-        amplitudes = self._parse_amplitudes(
-            self.conf.get("amplitude_mV", 100), self.analog_channels
+        amplitudes = parse_amplitudes(
+            self.conf.get("amplitude_mV", 100), self.analog_channels, integer=True
         )
         self.amplitude_mV = {
             channel: self._core.set_amplitude(channel, amplitude)
@@ -1226,34 +1234,6 @@ class Spectrum_AWG(Instrument, ConfAccessorMixin):
             f"initialized ({'mock' if self._mock else 'spcm'}): "
             f"amplitudes {self.amplitude_mV} mV, markers {self.markers}."
         )
-
-    @staticmethod
-    def _parse_amplitudes(raw, analog_channels: tuple[int, ...]) -> dict[int, int]:
-        """Normalize strictly typed per-channel amplitude configuration."""
-
-        if not isinstance(raw, dict):
-            amplitude = V.check_int(raw, "amplitude_mV")
-            return {channel: amplitude for channel in analog_channels}
-
-        normalized = {}
-        for key, value in raw.items():
-            if isinstance(key, (int, np.integer)) and not isinstance(key, (bool, np.bool_)):
-                channel = int(V.check_int(key, "amplitude_mV channel"))
-            elif isinstance(key, str) and key in {str(ch) for ch in analog_channels}:
-                channel = int(key)
-            else:
-                raise ValueError(
-                    f"invalid amplitude_mV channel {key!r}; available: {list(analog_channels)}"
-                )
-            if channel not in analog_channels:
-                raise ValueError(
-                    f"invalid amplitude_mV channel {channel}; available: {list(analog_channels)}"
-                )
-            if channel in normalized:
-                raise ValueError(f"duplicate amplitude_mV configuration for channel {channel}")
-            normalized[channel] = V.check_int(value, f"amplitude_mV[{key!r}]")
-
-        return {channel: normalized.get(channel, 100) for channel in analog_channels}
 
     @staticmethod
     def _parse_marker_routes(raw_markers: dict) -> dict[str, MarkerRoute]:
@@ -1284,16 +1264,6 @@ class Spectrum_AWG(Instrument, ConfAccessorMixin):
         if any(not (0 <= route.source <= 1) for route in markers.values()):
             raise ValueError(f"marker source channels must be 0 or 1: {markers}")
         return markers
-
-    @staticmethod
-    def _norm_trigger_type(tt) -> TriggerType:
-        if isinstance(tt, TriggerType):
-            return tt
-        if isinstance(tt, str):
-            return TriggerType[tt.upper()]
-        if isinstance(tt, int) and not isinstance(tt, bool):
-            return TriggerType(tt)
-        raise ValueError(f"invalid trigger_type: {tt!r}")
 
     def _granularity(self) -> tuple[int, int]:
         return self._core.memory_granularity()
@@ -1338,73 +1308,8 @@ class Spectrum_AWG(Instrument, ConfAccessorMixin):
             return "singlerestart", loops
         raise ValueError(f"unsupported trigger_type: {self._trigger_type}")
 
-    @staticmethod
-    def _digital_level(name: str, value) -> bool:
-        """Validate and normalize one digital level."""
-
-        if isinstance(value, (bool, np.bool_)):
-            return bool(value)
-        V.check_num(value, f"digital channel {name!r} level")
-        if value in (0, 1):
-            return bool(value)
-        raise ValueError(f"digital channel {name!r}: level must be bool, 0, or 1; got {value!r}")
-
-    @staticmethod
-    def _expand_digital(name: str, value, n_expected: int | None) -> np.ndarray:
-        """Expand a logical digital channel to a bool array.
-
-        Accepts a bool/0-1 array or a compact RLE list of (value, n_samples) pairs.
-
-        """
-
-        is_rle = (
-            isinstance(value, (list, tuple))
-            and len(value) > 0
-            and isinstance(value[0], (list, tuple))
-        )
-        if is_rle:
-            levels = []
-            counts = []
-            for run in value:
-                if not isinstance(run, (list, tuple)) or len(run) != 2:
-                    raise ValueError(
-                        f"digital channel {name!r}: each RLE entry must be "
-                        f"(value, n_samples); got {run!r}"
-                    )
-                level, count = run
-                levels.append(Spectrum_AWG._digital_level(name, level))
-                count = int(V.check_nonneg_int(count, f"digital channel {name!r} RLE n_samples"))
-                counts.append(count)
-
-            total = sum(counts)
-            if n_expected is not None and total != n_expected:
-                raise ValueError(
-                    f"digital channel {name!r} has {total} RLE samples, expected {n_expected}"
-                )
-            return np.repeat(np.asarray(levels, dtype=bool), counts)
-
-        raw = np.asarray(value)
-        if raw.ndim != 1:
-            raise ValueError(f"digital channel {name!r} must be 1-D, got shape {raw.shape}")
-        if n_expected is not None and raw.size != n_expected:
-            raise ValueError(
-                f"digital channel {name!r} has {raw.size} samples, expected {n_expected}"
-            )
-        if raw.dtype.kind == "b":
-            return np.ascontiguousarray(raw)
-        if raw.dtype.kind in "iuf":
-            if raw.dtype.kind == "f" and not np.all(np.isfinite(raw)):
-                raise ValueError(f"digital channel {name!r} contains a non-finite value")
-            if not np.all((raw == 0) | (raw == 1)):
-                raise ValueError(f"digital channel {name!r} contains a value other than 0 or 1")
-            return np.ascontiguousarray(raw, dtype=bool)
-        raise ValueError(
-            f"digital channel {name!r} must contain bool or numeric 0/1 values; "
-            f"got dtype {raw.dtype}"
-        )
-
     def _check_keys(self, params: dict, allowed: T.Iterable[str], label: str) -> bool:
-        unknown = [k for k in params if k not in set(allowed)]
+        unknown = unknown_keys(params, allowed)
         if unknown:
             return self.fail_with(f"unknown param(s) for label '{label}': {unknown}")
         return True
@@ -1510,7 +1415,7 @@ class Spectrum_AWG(Instrument, ConfAccessorMixin):
             return self.fail_with(
                 f"unknown digital channel(s) {unknown}; configured markers: {list(self.markers)}"
             )
-        tracks = {name: self._expand_digital(name, val, n) for name, val in digital.items()}
+        tracks = {name: expand_digital(name, val, n) for name, val in digital.items()}
 
         inactive_sources = {
             name: route.source
@@ -1525,7 +1430,7 @@ class Spectrum_AWG(Instrument, ConfAccessorMixin):
 
         p = ParamAccessor(params)
         rate = int(round(p.pos_num("rate")))
-        trigger_type = self._norm_trigger_type(p.get("trigger_type"))
+        trigger_type = norm_trigger_type(p.get("trigger_type"))
         n_runs = p.get("n_runs")
         if n_runs is not None:
             n_runs = int(p.pos_int("n_runs"))
@@ -1730,14 +1635,15 @@ class Spectrum_AWG(Instrument, ConfAccessorMixin):
                 for name, route in self.markers.items()
             },
             "trigger_types": [t.name for t in TriggerType],
-            "has_sequence_mode": bool(info.get("has_sequence_mode", False)),
+            # sequences are not implemented in this driver yet, even if the card supports
+            # them (see get("info")["has_sequence_mode"] for the hardware feature).
+            "has_sequence_mode": False,
             "file_transport": self._file_transport is not None,
-            "digital_min_duration": self.digital_min_duration,
         }
 
-    def _get_digital_rate(self, sample_rate: float) -> float:
+    def _get_digital_timing(self, sample_rate: float) -> DigitalTiming:
         divisor = 4.0 if sample_rate <= 5.0e9 else 8.0
-        return sample_rate / divisor
+        return DigitalTiming(sample_rate / divisor, self.digital_min_duration)
 
     def get(self, key: str, args=None, label: str = ""):
         if self.is_closed():
@@ -1772,8 +1678,8 @@ class Spectrum_AWG(Instrument, ConfAccessorMixin):
             return Vpeak_to_dBm(self.amplitude_mV[channel] / 1e3, self.load_impedance)
         elif key == "bounds":
             return self._get_bounds()
-        elif key == "digital_rate":
-            return self._get_digital_rate(float(args))
+        elif key == "digital_timing":
+            return self._get_digital_timing(float(args))
         else:
             self.logger.error(f"unknown get() key: {key!r}")
             return None
