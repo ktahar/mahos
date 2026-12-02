@@ -5,6 +5,12 @@
 .codex
 *~
 
+# this project uses reStructuredText for docs.
+# ignore markdown files (with a few exceptions) so that it can be used for temporary notes.
+*.md
+!AGENTS.md
+!misc/paper/paper.md
+
 # binaries / caches / generated data
 *.h5
 *.pkl
