@@ -112,9 +112,11 @@ class AWGStep:
     The semantics mirror :class:`Block <mahos.msgs.inst.pg_msgs.Block>` of pulse generators:
     a step optionally waits for a trigger event and then replays its segment `Nrep` times.
 
-    While waiting, outputs hold the last sample of the previous step (or the instrument's
-    idle value before the first step), so the previous segment should end at the desired
-    idle level (e.g., analog zero and markers low).
+    While waiting, analog outputs hold the last sample of the previous step (or the
+    instrument's idle value before the first step), so the previous segment should end at
+    the desired idle level (e.g., analog zero). Digital (marker) outputs may not be held:
+    depending on the instrument, they may go low while waiting
+    (e.g., Keysight M8190A), so markers should end low before a waiting step.
     The source of trigger events is selected by the ``trigger_type`` of
     :meth:`configure_sequence() <mahos.inst.awg_interface.AWGInterface.configure_sequence>`.
     Instruments without a native "wait before step" feature may emulate it, e.g., by

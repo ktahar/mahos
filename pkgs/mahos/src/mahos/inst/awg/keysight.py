@@ -19,7 +19,6 @@ This currently exposes the following classes for Keysight M8190A.
 from __future__ import annotations
 
 import logging
-import math
 import time
 import typing as T
 from dataclasses import dataclass
@@ -51,9 +50,11 @@ class DACMode:
     :ivar option: instrument option enabling this mode.
     :ivar dac_bits: DAC resolution in bits.
     :ivar vector: memory vector size (segment granularity) in samples.
-    :ivar marker_granularity: sample marker width granularity in samples (at >= 1 GS/s).
-    :ivar marker_min_gap: minimum low gap between sample marker pulses in samples
-        (at >= 1 GS/s).
+    :ivar marker_granularity: sample marker width granularity in samples. The high width
+        of a sample marker pulse is rounded up to a multiple of this, counted from the
+        rising edge (the falling edge is extended by up to ``marker_granularity - 1``).
+    :ivar marker_min_gap: minimum low gap between sample marker pulses in samples,
+        applied at every sample rate.
     :ivar max_rate: maximum sample rate in Hz.
     :ivar memory_standard: memory per channel in samples (standard).
     :ivar memory_02g: memory per channel in samples (option -02G).
@@ -123,55 +124,6 @@ SEQ_STATE_IDLE = 0
 SEQ_STATE_WAIT_TRIGGER = 1
 SEQ_STATE_RUNNING = 2
 SEQ_STATE_WAIT_ADVANCE = 3
-
-
-#: Scale the sample marker minimum gap below 1 GS/s by :func:`rate_divisor`.
-#: False (default): use the minimum gap of Table 6-2 of the User's Guide (96 / 128 samples)
-#: at every rate, as the manual states no rate dependence.
-#: True: assume the gap shrinks like Table 6-3 (e.g., 48 samples at 0.5 - 0.999 GS/s).
-#: This is unverified; set True only to test narrow gaps on hardware.
-SCALE_MARKER_MIN_GAP = False
-
-
-def rate_divisor(rate: float) -> int:
-    """Factor by which the sample marker uncertainty shrinks at low sample rates.
-
-    Table 6-3 of the User's Guide gives the uncertainty of the sample marker end position
-    in looped segments: 40 / 48 samples at >= 1 GS/s, and 1/2, 1/4, 1/8 of that below
-    1, 0.5, and 0.25 GS/s. This function returns 1, 2, 4, or 8 accordingly.
-
-    """
-
-    if rate >= 1e9:
-        return 1
-    if rate >= 0.5e9:
-        return 2
-    if rate >= 0.25e9:
-        return 4
-    return 8
-
-
-def marker_granularity(mode: DACMode, rate: float) -> int:
-    """Possible extension of a sample marker falling edge in samples at `rate` (Table 6-3).
-
-    The manual states this for looped segments; it is applied to every segment
-    conservatively for reporting (``sample_marker_max_extension``).
-
-    """
-
-    return max(1, mode.marker_granularity // rate_divisor(rate))
-
-
-def marker_min_gap(mode: DACMode, rate: float) -> int:
-    """Minimum low gap between sample marker pulses in samples at `rate`.
-
-    See :data:`SCALE_MARKER_MIN_GAP`.
-
-    """
-
-    if SCALE_MARKER_MIN_GAP:
-        return max(1, math.ceil(mode.marker_min_gap / rate_divisor(rate)))
-    return mode.marker_min_gap
 
 
 def quantize_analog(analog: np.ndarray, dac_bits: int) -> np.ndarray:
@@ -726,11 +678,13 @@ class Keysight_M8190A(Instrument, ConfAccessorMixin):
 
     Analog channel indices are 0-based (channel 0 is the front-panel channel 1).
     Each channel provides two digital outputs: the sample marker and the sync marker.
-    The sample marker has sample-exact rising edges, but its falling edges may be
-    extended by up to 40 samples in precision mode or 48 in speed mode (at >= 1 GS/s),
-    and low gaps shorter than the minimum gap (96 / 128 samples) are rejected.
-    The minimum gap is applied at every sample rate (see :data:`SCALE_MARKER_MIN_GAP`)
-    and reported as ``min_duration`` by ``get("digital_timing", sample_rate)``.
+    The sample marker has sample-exact rising edges, but the high width of each pulse is
+    rounded up to a multiple of 40 samples in precision mode or 48 in speed mode, counted
+    from the rising edge (so the falling edge may be extended by up to 39 / 47 samples)
+    in every segment, looped or not, and at every sample rate.
+    Low gaps shorter than the minimum gap (96 / 128 samples, Table 6-2 of the User's Guide)
+    are rejected at every sample rate. The minimum gap is reported as ``min_duration`` by
+    ``get("digital_timing", sample_rate)``.
     The sync marker only uses the first sample of each memory vector
     (48 / 64 samples), so its edges may be delayed; the largest delay is reported by
     ``get("waveform_info")`` and logged as a warning.
@@ -743,7 +697,8 @@ class Keysight_M8190A(Instrument, ConfAccessorMixin):
     In ``"sequence"``, a step with ``trigger=True`` waits for an event before starting.
     For the first step, the sequence is started in triggered mode by a start event;
     for the other steps, the previous table entry uses the "Repeat" advancement mode,
-    which holds its last sample until an advancement event. The trigger-to-output delay
+    which holds its last analog sample until an advancement event; the marker outputs
+    (sample and sync) go low while waiting (verified on hardware). The trigger-to-output delay
     is deterministic up to the sync clock period (one memory vector).
     ``TriggerType.IMMEDIATE`` cannot be used with such steps, and the other types require
     at least one of them. If the first step does not wait, the sequence runs
@@ -835,9 +790,22 @@ class Keysight_M8190A(Instrument, ConfAccessorMixin):
       ``get("waveform_info")``, ``get("finished")``, ``get("length")``,
       ``get("offsets")``, ``get("power")``, ``get("bounds")``, ``get("digital_timing")``.
 
-    Behaviors inferred from the User's Guide and to be verified on hardware: sample marker
-    minimum gap and falling-edge extension below 1 GS/s, software events with coupled
-    channels, and the marker outputs while holding the last sample.
+    Sample marker behavior measured on hardware (speed mode only, 2026-12):
+
+    - The high width is rounded up to a multiple of 48 samples counted from the rising
+      edge (independent of the pulse position) in non-looped segments too, with the same
+      48 samples at 1, 0.5, and 0.25 GS/s. Table 6-3 of the User's Guide states this only
+      for looped segments, and shrinking below 1 GS/s.
+    - The low time needed to separate two pulses (after the extension) was 48 samples at
+      >= 1 GS/s, 24 at 0.75 GS/s, and 25 at 0.5 GS/s, so the worst-case programmed gap
+      (47 + 48 = 95 samples) is within the minimum gap of 128 samples.
+    - At 0.25 GS/s, a programmed gap of 1 sample still separated the pulses, but the
+      edges moved (about 64 ns of low time). Gaps of >= 128 samples behave as programmed.
+    - Precision mode is not measured; its values (40 and 96 samples) follow the manual.
+
+    When both channels are used, they are coupled and share one sequencer: software
+    start and advancement events are sent once, to the first channel (verified on
+    hardware: sending them to both channels duplicates the event).
 
     """
 
@@ -1075,8 +1043,8 @@ class Keysight_M8190A(Instrument, ConfAccessorMixin):
             )
         tracks = {k: expand_digital(k, v, n) for k, v in digital.items()}
 
-        gap = marker_min_gap(self.mode, rate)
-        gran = marker_granularity(self.mode, rate)
+        gap = self.mode.marker_min_gap
+        gran = self.mode.marker_granularity
         words = {}
         for ch in active:
             smp = sync = None
@@ -1109,17 +1077,43 @@ class Keysight_M8190A(Instrument, ConfAccessorMixin):
 
     # Programming
 
+    def _warn_wait_levels(self, step: int, segment: str, held: dict[int, np.ndarray]):
+        """Warn about the output levels while waiting for a trigger before `step`.
+
+        Analog outputs hold the last sample of the previous segment, but marker outputs
+        go low (both verified on hardware).
+
+        """
+
+        last = {ch: int(w[-1]) & 0xFFFF for ch, w in held.items()}
+        analog = [ch for ch, u in last.items() if u >> 2]
+        if analog:
+            self.logger.warning(
+                f"step {step} waits for a trigger while holding the non-zero last analog "
+                f"sample of segment {segment!r} on channels {analog}."
+            )
+        bits = {"sample": 0, "sync": 1}
+        markers = [
+            mname
+            for mname, route in self.markers.items()
+            if route.channel in last and (last[route.channel] >> bits[route.kind]) & 1
+        ]
+        if markers:
+            self.logger.warning(
+                f"markers {markers} end high in segment {segment!r} but go low while "
+                f"step {step} waits for a trigger (marker outputs are not held)."
+            )
+
     def _check_marker_boundaries(
         self,
         stats: dict,
         n_segments: int,
         steps: list[tuple[int, int]],
         repeat: bool,
-        rate: float,
     ):
         """Check sample marker gaps across segment boundaries (raises ValueError)."""
 
-        gap = marker_min_gap(self.mode, rate)
+        gap = self.mode.marker_min_gap
         for mname, edges in stats["marker_edges"].items():
             if len(edges) != n_segments:
                 # segments without this marker are all low.
@@ -1289,7 +1283,7 @@ class Keysight_M8190A(Instrument, ConfAccessorMixin):
                 f"(min {min_n}, step {self.mode.vector})"
             )
         repeat = trigger_type == TriggerType.IMMEDIATE and (n_runs is None or n_runs > 1)
-        self._check_marker_boundaries(stats, 1, [(0, 1)], repeat, rate)
+        self._check_marker_boundaries(stats, 1, [(0, 1)], repeat)
         entries = [SequenceEntry(1)]
         if not self._program([words], entries, active, rate, trigger_type, n_runs, trigger_level):
             return False
@@ -1407,11 +1401,9 @@ class Keysight_M8190A(Instrument, ConfAccessorMixin):
             self.logger.warning(msg)
 
         for i in range(1, len(steps)):
-            held = built[entries[i - 1].segment_id - 1][1]
-            if waits[i] and any(int(w[-1]) != 0 for w in held.values()):
-                self.logger.warning(
-                    f"step {i} waits for a trigger while holding a non-zero last sample "
-                    f"(analog or markers) of segment {steps[i - 1].segment!r}."
+            if waits[i]:
+                self._warn_wait_levels(
+                    i, steps[i - 1].segment, built[entries[i - 1].segment_id - 1][1]
                 )
 
         # segments without a marker are all low: fill the missing entries.
@@ -1431,7 +1423,6 @@ class Keysight_M8190A(Instrument, ConfAccessorMixin):
             len(segments),
             [(e.segment_id - 1, e.segment_loops) for e in entries],
             repeat,
-            rate,
         )
 
         words = [w for _, w in built]
@@ -1539,15 +1530,15 @@ class Keysight_M8190A(Instrument, ConfAccessorMixin):
     def _trigger(self) -> bool:
         if not self._active:
             return self.fail_with("not configured")
+        # coupled channels share one sequencer: an event sent to one channel applies to
+        # both, so each event is sent once (sending it per channel duplicates it).
         ch = self._active[0]
         if self.has_sequence_mode:
             state, _ = self._core.sequencer_state(ch)
             if state in (SEQ_STATE_RUNNING, SEQ_STATE_WAIT_ADVANCE) and self._has_wait:
-                for c in self._active:
-                    self._core.advance(c)
+                self._core.advance(ch)
                 return True
-        for c in self._active:
-            self._core.begin(c)
+        self._core.begin(ch)
         return True
 
     def set(self, key: str, value=None, label: str = "") -> bool:
@@ -1558,8 +1549,9 @@ class Keysight_M8190A(Instrument, ConfAccessorMixin):
             if key == "trigger":
                 return self._trigger()
             elif key == "advance":
-                for c in self._active:
-                    self._core.advance(c)
+                if not self._active:
+                    return self.fail_with("not configured")
+                self._core.advance(self._active[0])  # once for coupled channels
                 return True
             elif key == "amplitude":
                 if not isinstance(value, (tuple, list)) or len(value) != 2:
@@ -1593,7 +1585,7 @@ class Keysight_M8190A(Instrument, ConfAccessorMixin):
     def _get_digital_timing(self, sample_rate: float) -> DigitalTiming:
         """Digital timing at `sample_rate`: the sample marker minimum gap bounds durations."""
 
-        min_duration = marker_min_gap(self.mode, sample_rate) / sample_rate
+        min_duration = self.mode.marker_min_gap / sample_rate
         return DigitalTiming(sample_rate / self.digital_rate_divisor, min_duration)
 
     def _get_bounds(self) -> dict:

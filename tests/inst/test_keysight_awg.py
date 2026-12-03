@@ -12,7 +12,6 @@ import numpy as np
 import pytest
 
 from mahos.inst.awg_file import save_sequence, save_waveforms
-from mahos.inst.awg import keysight
 from mahos.inst.awg.keysight import (
     select_dac_mode,
     MockSCPI,
@@ -226,7 +225,8 @@ def test_configure_triggered_modes(awg, trigger_type, slope):
         assert f":ARM:TRIG:SLOP {slope}" in cmds
     assert awg.start()
     assert awg.set("trigger")
-    assert cmds[-2:] == [":TRIG:BEG1", ":TRIG:BEG2"]
+    # coupled channels: one start event (sending one per channel duplicates it).
+    assert cmds[-2:] == [":INIT:IMM1", ":TRIG:BEG1"]
 
     assert not awg.configure(waveform_params(trigger_type=trigger_type, n_runs=2), "waveforms")
 
@@ -310,15 +310,20 @@ def test_configure_sequence_wait_steps(awg, capsys):
     assert list(table[:, 2]) == [1, 2, 1]
     # first step does not wait: continuous mode.
     assert ":INIT:CONT1:STAT 1" in commands(awg)
-    # only segment "b" ends with the laser high while waiting.
-    held = [line for line in capsys.readouterr().out.splitlines() if "holding" in line]
-    assert len(held) == 1 and "step 2" in held[0]
+    # only segment "b" ends with the laser high, which goes low while waiting.
+    out = capsys.readouterr().out.splitlines()
+    low = [line for line in out if "go low" in line]
+    assert len(low) == 1 and "step 2" in low[0] and "'laser'" in low[0]
+    assert not [line for line in out if "analog" in line and "waits" in line]
 
     # trigger() while running a sequence with waiting steps -> advancement event.
     awg._core._inst.query = lambda cmd: str(2 << 19) if "SEQ:STAT" in cmd else "0"
     assert awg.start()
     assert awg.set("trigger")
-    assert commands(awg)[-1] == ":TRIG:ADV2"
+    cmds = commands(awg)
+    assert cmds[-1] == ":TRIG:ADV1" and ":TRIG:ADV2" not in cmds
+    assert awg.set("advance")
+    assert commands(awg)[-2:] == [":TRIG:ADV1", ":TRIG:ADV1"]
 
 
 def test_configure_sequence_first_step_wait(awg):
@@ -341,7 +346,8 @@ def test_configure_sequence_first_step_wait(awg):
     awg._core._inst.query = lambda cmd: str(1 << 19) if "SEQ:STAT" in cmd else "0"
     assert awg.start()
     assert awg.set("trigger")
-    assert commands(awg)[-1] == ":TRIG:BEG2"
+    cmds = commands(awg)
+    assert cmds[-1] == ":TRIG:BEG1" and ":TRIG:BEG2" not in cmds
 
 
 def test_configure_sequence_rejects_invalid(awg):
@@ -456,7 +462,7 @@ def test_configure_sequence_file(tmp_path):
         inst.close()
 
 
-def test_bounds_and_digital_timing(awg, monkeypatch):
+def test_bounds_and_digital_timing(awg):
     bounds = awg.get("bounds")
     assert bounds["analog_channels"] == (0, 1)
     assert bounds["sample_rate"] == (125e6, 8e9)
@@ -473,12 +479,9 @@ def test_bounds_and_digital_timing(awg, monkeypatch):
     }
     assert "digital_min_duration" not in bounds
     assert awg.get("digital_timing", 8e9) == (8e9, pytest.approx(96 / 8e9))
-    # the minimum gap is 96 samples at every rate by default ...
+    # the minimum gap is 96 samples at every rate.
     assert awg.get("digital_timing", 0.5e9) == (0.5e9, pytest.approx(96 / 0.5e9))
-    # ... and scales below 1 GS/s with SCALE_MARKER_MIN_GAP (unverified option).
-    monkeypatch.setattr(keysight, "SCALE_MARKER_MIN_GAP", True)
-    assert awg.get("digital_timing", 0.5e9) == (0.5e9, pytest.approx(48 / 0.5e9))
-    assert awg.get("digital_timing", 0.125e9) == (0.125e9, pytest.approx(12 / 0.125e9))
+    assert awg.get("digital_timing", 0.125e9) == (0.125e9, pytest.approx(96 / 0.125e9))
 
 
 def test_check_boundary_gaps():
@@ -587,3 +590,25 @@ def test_speed_only_instrument_selects_speed_mode():
         assert ":TRAC1:DWID WSP" in commands(inst)
     finally:
         inst.close()
+
+
+@pytest.mark.parametrize("rate", [8e9, 0.5e9, 0.25e9])
+def test_sample_marker_extension_independent_of_rate(awg, rate):
+    # measured on hardware: widths round up to the granularity (40 in precision mode)
+    # counted from the rising edge, at every rate.
+    laser = [(False, 1000), (True, 41), (False, FLAT - 1041)]
+    assert awg.configure(waveform_params(digital={"laser": laser}, rate=rate), "waveforms")
+    assert awg.get("waveform_info")["sample_marker_max_extension"] == 39
+
+
+def test_configure_sequence_warns_held_analog(awg, capsys):
+    n = 130 * VEC
+    segments = [AWGSegment("a", {0: 0.5 * np.ones(n)}), AWGSegment("b", {0: np.zeros(n)})]
+    steps = [AWGStep("a"), AWGStep("b", trigger=True)]
+    params = {"segments": segments, "steps": steps, "rate": 8e9, "trigger_type": "SOFTWARE"}
+    capsys.readouterr()
+    assert awg.configure(params, "sequence")
+    out = capsys.readouterr().out.splitlines()
+    held = [line for line in out if "non-zero last analog" in line]
+    assert len(held) == 1 and "step 1" in held[0] and "[0]" in held[0]
+    assert not [line for line in out if "go low" in line]
