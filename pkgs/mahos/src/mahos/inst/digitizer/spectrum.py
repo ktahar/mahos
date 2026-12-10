@@ -301,11 +301,7 @@ class Spectrum_AnalogIn(Instrument, ConfAccessorMixin):
         ):
             path = ch.path(conf.input_path)
             if conf.input_path == 0:
-                # why Channel.termination() doesn't return int?
-                # TODO: made a PR to spcm https://github.com/SpectrumInstrumentation/spcm/pull/10
-                # change here after this PR is merged and inst-requirements.txt is updated.
-                ch.termination(int(conf.term_50))
-                term = ch.get_termination()
+                term = ch.termination(int(conf.term_50))
             else:
                 term = 1
             # COUPLING_DC is 0, so this is logical inversion.
